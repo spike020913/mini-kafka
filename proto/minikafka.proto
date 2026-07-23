@@ -1,0 +1,156 @@
+// mini-kafka wire protocol. One gRPC service serves clients (produce/fetch/
+// consumer-group RPCs) and inter-broker traffic (replica fetch, AlterIsr).
+syntax = "proto3";
+package minikafka;
+
+enum Err {
+  NONE = 0;
+  UNKNOWN_TOPIC_OR_PARTITION = 1;
+  NOT_LEADER = 2;                // stale metadata: refresh and retry
+  OFFSET_OUT_OF_RANGE = 3;       // fetch offset outside [log_start, log_end]
+  OUT_OF_ORDER_SEQUENCE = 4;     // idempotence: gap in producer sequence
+  NOT_ENOUGH_REPLICAS = 5;       // |ISR| < min.insync.replicas (acks=all)
+  REQUEST_TIMED_OUT = 6;         // acks=all not satisfied in time; retry is safe
+  BUSY = 7;                      // broker backpressure: unreplicated bytes budget full
+  NOT_COORDINATOR = 8;           // wrong broker for this consumer group
+  REBALANCE_IN_PROGRESS = 9;     // rejoin the group
+  ILLEGAL_GENERATION = 10;       // fenced: member acting on a stale generation
+  UNKNOWN_MEMBER = 11;           // fenced: member evicted (session timeout)
+  NOT_CONTROLLER = 12;
+  FENCED_LEADER_EPOCH = 13;      // replica fetch carried a stale/newer epoch
+  NO_LEADER = 14;                // election pending / partition offline
+  INVALID_REQUEST = 15;
+}
+
+// ---------- metadata ----------
+message BrokerInfo { int32 id = 1; string addr = 2; }
+
+message PartitionMeta {
+  int32  id           = 1;
+  int32  leader       = 2;   // broker id, -1 = offline
+  int32  leader_epoch = 3;   // bumped on every leader change; fences zombies
+  repeated int32 replicas = 4;
+  repeated int32 isr      = 5;
+}
+
+message TopicMeta { string name = 1; repeated PartitionMeta partitions = 2; }
+
+// Stored serialized in Redis under mk:meta; the controller is the only writer.
+message ClusterMeta {
+  int64 version    = 1;
+  int32 controller = 2;
+  repeated TopicMeta topics = 3;
+}
+
+message MetadataRequest {
+  repeated string topics = 1;  // empty = all
+  string group = 2;            // if set, response carries the group coordinator
+}
+message MetadataResponse {
+  Err error = 1;
+  ClusterMeta meta = 2;
+  repeated BrokerInfo brokers = 3;  // currently alive brokers
+  BrokerInfo coordinator = 4;       // valid iff request.group was set
+}
+
+message CreateTopicRequest { string name = 1; int32 partitions = 2; int32 replication_factor = 3; }
+message CreateTopicResponse { Err error = 1; }
+
+// ---------- produce ----------
+message Record { bytes key = 1; bytes value = 2; }
+
+message ProduceRequest {
+  string topic     = 1;
+  int32  partition = 2;
+  int64  producer_id = 3;  // -1 = idempotence disabled
+  int64  base_seq    = 4;  // sequence of records[0]; consecutive within batch
+  int32  acks        = 5;  // 1 = leader, -1 = all ISR (subject to min.insync)
+  int32  timeout_ms  = 6;
+  repeated Record records = 7;
+}
+message ProduceResponse {
+  Err   error = 1;
+  int64 base_offset = 2;     // -1 on duplicate of an older (non-last) batch
+  int64 high_watermark = 3;
+}
+
+// ---------- fetch (consumers and follower replication) ----------
+message FetchRequest {
+  string topic     = 1;
+  int32  partition = 2;
+  int64  offset    = 3;
+  int32  max_bytes = 4;
+  int32  max_wait_ms = 5;    // long-poll when no data
+  int32  replica_id  = 6;    // -1 = consumer; >=0 = follower broker id
+  int32  leader_epoch = 7;   // follower's view, for fencing; -1 from consumers
+}
+message FetchResponse {
+  Err   error = 1;
+  bytes frames = 2;          // raw log frames (see src/record.h); byte-identical log shipping
+  int64 high_watermark = 3;
+  int64 log_end_offset = 4;  // lets a diverged follower truncate
+  int32 leader_epoch = 5;
+}
+
+// ---------- idempotent producer ----------
+message InitProducerRequest {}
+message InitProducerResponse { Err error = 1; int64 producer_id = 2; }
+
+// ---------- consumer groups ----------
+message TopicPartition { string topic = 1; int32 partition = 2; }
+
+message JoinGroupRequest {
+  string group = 1;
+  string member_id = 2;      // empty on first join; server assigns
+  repeated string topics = 3;
+  int32 session_timeout_ms = 4;
+}
+message JoinGroupResponse {
+  Err error = 1;
+  string member_id = 2;
+  int32 generation = 3;
+  repeated TopicPartition assignment = 4;  // server-side round-robin assignment
+}
+
+message HeartbeatRequest { string group = 1; string member_id = 2; int32 generation = 3; }
+message HeartbeatResponse { Err error = 1; }
+
+message LeaveGroupRequest { string group = 1; string member_id = 2; }
+message LeaveGroupResponse { Err error = 1; }
+
+message OffsetEntry { TopicPartition tp = 1; int64 offset = 2; }
+
+message CommitOffsetsRequest {
+  string group = 1;
+  string member_id = 2;   // commits are fenced by (member, generation)
+  int32 generation = 3;
+  repeated OffsetEntry offsets = 4;
+}
+message CommitOffsetsResponse { Err error = 1; }
+
+message FetchOffsetsRequest { string group = 1; repeated TopicPartition tps = 2; }
+message FetchOffsetsResponse { Err error = 1; repeated OffsetEntry offsets = 2; }  // -1 = none committed
+
+// ---------- inter-broker: leader -> controller ----------
+message AlterIsrRequest {
+  string topic = 1;
+  int32 partition = 2;
+  int32 leader_id = 3;
+  int32 leader_epoch = 4;    // controller rejects stale epochs: a fenced ("zombie")
+  repeated int32 new_isr = 5;// leader can never shrink ISR and then ack alone
+}
+message AlterIsrResponse { Err error = 1; }
+
+service Broker {
+  rpc GetMetadata (MetadataRequest) returns (MetadataResponse);
+  rpc CreateTopic (CreateTopicRequest) returns (CreateTopicResponse);
+  rpc InitProducer (InitProducerRequest) returns (InitProducerResponse);
+  rpc Produce (ProduceRequest) returns (ProduceResponse);
+  rpc Fetch (FetchRequest) returns (FetchResponse);
+  rpc AlterIsr (AlterIsrRequest) returns (AlterIsrResponse);
+  rpc JoinGroup (JoinGroupRequest) returns (JoinGroupResponse);
+  rpc Heartbeat (HeartbeatRequest) returns (HeartbeatResponse);
+  rpc LeaveGroup (LeaveGroupRequest) returns (LeaveGroupResponse);
+  rpc CommitOffsets (CommitOffsetsRequest) returns (CommitOffsetsResponse);
+  rpc FetchOffsets (FetchOffsetsRequest) returns (FetchOffsetsResponse);
+}
