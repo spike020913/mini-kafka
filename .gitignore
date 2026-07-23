@@ -1,0 +1,9 @@
+build/
+_cluster/
+data/
+__pycache__/
+*.pyc
+.pytest_cache/
+clients/python/minikafka/gen/*_pb2*.py
+mk_ut_*/
+.DS_Store

@@ -1,0 +1,4 @@
+# Python client + integration tests
+grpcio>=1.48
+grpcio-tools>=1.48
+pytest>=7.0
